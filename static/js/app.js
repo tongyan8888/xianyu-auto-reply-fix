@@ -7095,6 +7095,7 @@ async function configAIReply(accountId) {
     document.getElementById('promptPrice').value = prompts.price || '';
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
+    await loadBargainConfig(accountId);
 
     // 切换设置显示状态
     toggleAIReplySettings();
@@ -7236,6 +7237,10 @@ async function saveAIReplyConfig() {
         });
         if (!pauseResponse.ok) {
             showToast('AI主配置已保存，但人工暂停设置未保存，请检查时长后重试','warning');
+            return;
+        }
+        if (!(await saveBargainConfig(accountId))) {
+            showToast('AI主配置已保存，但议价把关规则未保存，请检查后重试','warning');
             return;
         }
         showToast('AI回复配置保存成功', 'success');
@@ -13435,6 +13440,7 @@ async function editItem(cookieId, itemId) {
         document.getElementById('editItemIdDisplay').value = item.item_id;
         document.getElementById('editItemDetail').value = item.item_detail || '';
         document.getElementById('editItemAiPrompt').value = item.ai_prompt || '';
+        await loadItemBargain(item.cookie_id, item.item_id);
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editItemModal'));
@@ -13473,6 +13479,12 @@ async function saveItemDetail() {
     });
 
     if (response.ok) {
+        try {
+            await saveItemBargain(cookieId, itemId);
+        } catch (bargainError) {
+            showToast(`商品详情已保存，但议价设置未保存: ${bargainError.message}`, 'warning');
+            return;
+        }
         showToast('商品详情更新成功', 'success');
 
         // 关闭模态框

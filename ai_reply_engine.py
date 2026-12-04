@@ -45,7 +45,7 @@ class AIReplyEngine:
             'default': '''【一般咨询】
 基于商品信息回答物流、售后等问题。
 如果问题超出商品信息范围，回复："等等，这个我需要看一看"
-如果客户明确询问退款，回复："虚拟产品，一旦发出是不可以退款的"'''
+如果客户明确询问退款，回复："{refund_reply}"'''
         }
     
     def _resolve_api_type(self, settings: dict) -> str:
@@ -71,7 +71,7 @@ class AIReplyEngine:
         model_name = settings.get('model_name', '').lower()
         return 'gemini' in model_name
     
-    def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict) -> str:
+    def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict, refund_reply: str = '') -> str:
         """
         构建统一的系统提示词
         将意图判断和回复生成整合到一个提示词中
@@ -80,11 +80,7 @@ class AIReplyEngine:
         price_guide = custom_prompts.get('price', self.default_prompts['price'])
         tech_guide = custom_prompts.get('tech', self.default_prompts['tech'])
         default_guide = custom_prompts.get('default', self.default_prompts['default'])
-        
-        # 获取议价设置
-        max_bargain_rounds = settings.get('max_bargain_rounds', 3)
-        max_discount_percent = settings.get('max_discount_percent', 10)
-        max_discount_amount = settings.get('max_discount_amount', 100)
+        default_guide = default_guide.replace('{refund_reply}', refund_reply or '')
         
         unified_prompt = f"""你是一位专业的电商客服AI助手。请根据用户消息和上下文，直接生成合适的回复。
 
@@ -99,7 +95,7 @@ class AIReplyEngine:
 
 ### 当用户明确要求降价/优惠/砍价时
 {price_guide}
-- 议价限制：最多{max_bargain_rounds}轮，最大优惠{max_discount_percent}%或{max_discount_amount}元
+- 能让到多少钱以用户消息里的【议价状态】为准，不要自己定价
 
 ### 当用户询问产品技术/功能/使用问题时
 {tech_guide}
@@ -238,7 +234,8 @@ class AIReplyEngine:
             logger.error(f"Gemini API 响应格式错误: {result} - {e}")
             raise Exception(f"Gemini API 响应格式错误: {result}")
 
-    def _call_openai_chat_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_openai_chat_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7,
+                              extra: Optional[dict] = None) -> str:
         """调用OpenAI Chat Completions API（兼容OpenAI / Ollama / 其他兼容服务）"""
         base_url = settings['base_url'].rstrip('/')
         if not base_url.endswith('/v1'):
@@ -256,6 +253,8 @@ class AIReplyEngine:
             "max_tokens": max_tokens,
             "temperature": temperature
         }
+        if extra:
+            data.update(extra)
 
         logger.info(f"OpenAI Chat API请求: {url}")
         response = requests.post(url, headers=headers, json=data, timeout=30)
@@ -392,9 +391,14 @@ class AIReplyEngine:
                 self._chat_locks[chat_id] = threading.Lock()
             return self._chat_locks[chat_id]
     
+    def apply_pending_handoff(self, cookie_id: str, user_id: str, item_id: str) -> bool:
+        """AI回复发出后调用：本轮触发了转人工时，暂停这个买家+商品的AI。"""
+        from bargain import get_pipeline
+        return get_pipeline().apply_pending_handoff(cookie_id, user_id, item_id)
+
     def generate_reply(self, message: str, item_info: dict, chat_id: str,
                       cookie_id: str, user_id: str, item_id: str,
-                      skip_wait: bool = False) -> Optional[str]:
+                      skip_wait: bool = False, buyer_name: str = '') -> Optional[str]:
         """
         生成AI回复 - 统一意图识别与回复生成
         AI会自动判断用户意图并生成合适的回复，避免关键词误判
@@ -440,14 +444,23 @@ class AIReplyEngine:
                 # 2. 获取对话历史
                 context = self.get_conversation_context(chat_id, cookie_id)
 
-                # 3. 获取对话轮数和议价设置（供AI参考）
+                # 3. 议价计数、买家风控、转人工判断（bargain/）
+                from bargain import get_pipeline
+                from bargain.config import refund_reply
+                pipeline = get_pipeline()
+                buyer_text = "\n".join(m['content'] for m in (recent_messages or [])) or message
+                turn = pipeline.before_ai(
+                    cookie_id=cookie_id, chat_id=chat_id, buyer_id=user_id, buyer_name=buyer_name,
+                    item_id=item_id, message=buyer_text, item_info=item_info, settings=settings,
+                )
+                if turn.skip_ai:
+                    if turn.fixed_reply:
+                        self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", turn.fixed_reply, intent='handoff')
+                    return turn.fixed_reply
                 conversation_rounds = self.get_conversation_rounds(chat_id, cookie_id)
-                max_bargain_rounds = settings.get('max_bargain_rounds', 3)
-                max_discount_percent = settings.get('max_discount_percent', 10)
-                max_discount_amount = settings.get('max_discount_amount', 100)
 
                 # 4. 构建统一的系统提示词（整合意图判断和回复生成）
-                system_prompt = self._build_unified_system_prompt(custom_prompts, settings)
+                system_prompt = self._build_unified_system_prompt(custom_prompts, settings, refund_reply(turn.config))
 
                 # 5. 构建商品信息
                 item_desc = format_ai_item_context(item_info)
@@ -468,9 +481,9 @@ class AIReplyEngine:
 {context_str if context_str else '(新对话，暂无历史)'}
 
 ## 对话状态
-- 当前对话轮数：第{conversation_rounds + 1}轮
-- 议价限制：最多{max_bargain_rounds}轮议价后需坚持底价
-- 最大可优惠：{max_discount_percent}%或{max_discount_amount}元
+- 当前对话轮数：第{conversation_rounds}轮
+
+{turn.prompt_state}
 
 ## 当前用户消息
 {message}
@@ -485,6 +498,8 @@ class AIReplyEngine:
 
                 # 9. 根据API类型调用对应的AI接口
                 reply = None
+                # 技术问题且用通义千问（DashScope 兼容模式）时开联网搜索
+                search_extra = {"enable_search": True} if turn.enable_search else None
                 api_type = self._resolve_api_type(settings)
                 logger.info(f"使用 {api_type} API生成回复")
 
@@ -493,27 +508,33 @@ class AIReplyEngine:
                     # 1) /apps/{app_id} 应用模式 -> 走百炼应用API
                     # 2) compatible-mode/v1 兼容模式 -> 走OpenAI Chat Completions
                     if self._is_dashscope_app_api(settings):
-                        reply = self._call_dashscope_api(settings, messages, max_tokens=150, temperature=0.7)
+                        reply = self._call_dashscope_api(settings, messages, max_tokens=150, temperature=turn.temperature)
                     else:
                         logger.info("DashScope检测为兼容模式（非/apps/），改走OpenAI兼容Chat API")
-                        reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=0.7)
+                        reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=turn.temperature,
+                                                   extra=search_extra)
                 elif api_type == 'gemini':
-                    reply = self._call_gemini_api(settings, messages, max_tokens=150, temperature=0.7)
+                    reply = self._call_gemini_api(settings, messages, max_tokens=150, temperature=turn.temperature)
                 elif api_type == 'openai_responses':
-                    reply = self._call_openai_responses_api(settings, messages, max_tokens=150, temperature=0.7)
+                    reply = self._call_openai_responses_api(settings, messages, max_tokens=150, temperature=turn.temperature)
                 elif api_type == 'anthropic':
-                    reply = self._call_anthropic_api(settings, messages, max_tokens=150, temperature=0.7)
+                    reply = self._call_anthropic_api(settings, messages, max_tokens=150, temperature=turn.temperature)
                 elif api_type == 'azure_openai':
-                    reply = self._call_azure_openai_api(settings, messages, max_tokens=150, temperature=0.7)
+                    reply = self._call_azure_openai_api(settings, messages, max_tokens=150, temperature=turn.temperature)
                 else:
                     # openai / ollama / 空值 均走 chat/completions
-                    reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=0.7)
+                    reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=turn.temperature,
+                                                   extra=search_extra)
 
                 if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
                     return None
 
-                # 10. 保存AI回复到对话记录
-                self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=None)
+                # 10. 发出前把关：防导流、超范围承诺、包邮、底价
+                reply = pipeline.after_ai(turn, reply)
+
+                # 11. 保存AI回复到对话记录
+                intent_label = 'bargain' if turn.intent.bargain else None
+                self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=intent_label)
                 
                 logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")
                 return reply
@@ -528,14 +549,14 @@ class AIReplyEngine:
 
     async def generate_reply_async(self, message: str, item_info: dict, chat_id: str,
                                    cookie_id: str, user_id: str, item_id: str,
-                                   skip_wait: bool = False) -> Optional[str]:
+                                   skip_wait: bool = False, buyer_name: str = '') -> Optional[str]:
         """
         异步包装器：在独立线程池中执行同步的 `generate_reply`，并返回结果。
         这样可以在异步代码中直接 await，而不阻塞事件循环。
         """
         try:
             import asyncio as _asyncio
-            return await _asyncio.to_thread(self.generate_reply, message, item_info, chat_id, cookie_id, user_id, item_id, skip_wait)
+            return await _asyncio.to_thread(self.generate_reply, message, item_info, chat_id, cookie_id, user_id, item_id, skip_wait, buyer_name)
         except Exception as e:
             logger.error(f"异步生成回复失败: {e}")
             return None

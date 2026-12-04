@@ -898,6 +898,12 @@ class OrderStatusHandler:
                         publish_order_update_event(order_id, source='order_status_handler')
                     except Exception as publish_e:
                         logger.warning(f"发布订单状态事件失败: order_id={order_id}, error={publish_e}")
+
+                    try:
+                        from bargain import on_order_status
+                        on_order_status({**current_order, 'order_status': new_status}, current_status, new_status)
+                    except Exception as watch_e:
+                        logger.warning(f"订单风控提醒失败: order_id={order_id}, error={watch_e}")
                     
                     status_text = self.status_mapping.get(new_status, new_status)
                     if self.config.get('enable_status_logging', True):
