@@ -22,7 +22,8 @@ from bargain.buyer_risk import RED, YELLOW, RiskState, assess
 from bargain.config import refund_reply
 from bargain.guard import check_reply, is_fallback
 from bargain.intent import BuyerIntent, classify
-from bargain.policy import ItemPolicy, allowed_price, bargain_temperature, build_policy
+from bargain.policy import (ItemPolicy, allowed_price, bargain_temperature, build_policy, hold_accept_price,
+                            is_hold_round)
 from bargain.prices import to_decimal
 from bargain.store import BargainStore
 
@@ -70,8 +71,14 @@ def _prompt_state(turn: Turn) -> str:
     else:
         allowed = allowed_price(p, turn.rounds)
         if turn.rounds > p.max_rounds:
-            lines.append(f'- 议价次数已用完：礼貌但坚定地坚持 {_fmt(allowed)} 元，不再让价')
+            lines.append(f'- 议价次数已用完：礼貌但坚定地坚持 {_fmt(allowed)} 元，不再让价，语气诚恳带点无奈（比如真的是最低了，再少就亏了）')
+        elif turn.intent.bargain and is_hold_round(p, turn.rounds):
+            lines.append(f'- 本轮先不让价，坚持挂牌价 {_fmt(p.list_price)} 元，不要报任何更低的价格。'
+                         '语气可怜一点、真诚一点，诉诉苦：比如价格已经挂得很实在了、东西自己用着挺爱惜舍不得、'
+                         '真心想给它找个好买家；每次换个说法，不要重复同一句')
+            lines.append(f'- 例外：买家报价不低于 {_fmt(hold_accept_price(p))} 元，可以爽快答应')
         elif turn.intent.bargain:
+            lines.append('- 让价时语气带点心疼和无奈（比如"咬咬牙给您让一点"），显得让得不容易')
             lines.append(f'- 本轮最多可让到 {_fmt(allowed)} 元。买家报价不低于这个数可以答应；低于就婉拒，报 {_fmt(allowed)} 元或更高')
         else:
             lines.append(f'- 目前可接受的成交价是 {_fmt(allowed)} 元；买家没在砍价时不要主动降价，问价就报挂牌价 {_fmt(p.list_price)} 元')

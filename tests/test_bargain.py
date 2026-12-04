@@ -11,7 +11,8 @@ from bargain.guard import check_reply, filter_diversion, find_promise, promises_
 from bargain.intent import classify
 from bargain.order_watch import on_order_status
 from bargain.pipeline import ORDER_ACK, BargainPipeline
-from bargain.policy import ItemPolicy, allowed_price, bargain_temperature, build_policy, derive_floor
+from bargain.policy import (ItemPolicy, allowed_price, bargain_temperature, build_policy, derive_floor,
+                            hold_accept_price, is_hold_round)
 from bargain.prices import extract_our_prices, parse_cn_number, to_decimal
 from bargain.store import BargainStore, initialize_bargain_schema
 from utils.ai_pause import AIPauseStore, initialize_ai_pause_schema
@@ -154,7 +155,22 @@ class PolicyTests(unittest.TestCase):
         p = policy('2500', rounds=3)
         prices = [allowed_price(p, r) for r in range(0, 6)]
         self.assertEqual(prices[0], LIST)
-        self.assertEqual(prices[1:], [D('2640'), D('2570'), D('2500'), D('2500'), D('2500')])
+        self.assertEqual(prices[1:], [LIST, LIST, D('2500'), D('2500'), D('2500')])   # 前两次不让
+
+    def test_allowed_price_hold_then_half_then_floor(self):
+        p = policy('130', rounds=4, list_price=D('169'))
+        self.assertEqual([allowed_price(p, r) for r in range(0, 7)],
+                         [D('169'), D('169'), D('169'), D('150'), D('130'), D('130'), D('130')])
+        self.assertTrue(is_hold_round(p, 2))
+        self.assertFalse(is_hold_round(p, 3))
+        self.assertEqual(hold_accept_price(p), D('161'))
+
+    def test_hold_rounds_leave_one_round_to_floor(self):
+        p = policy('2500', rounds=1)
+        self.assertEqual(allowed_price(p, 1), D('2500'))
+        self.assertFalse(is_hold_round(p, 1))
+        self.assertEqual(hold_accept_price(policy('29', rounds=4, list_price=D('30'))), D('29'))
+        self.assertEqual(hold_accept_price(policy('25', rounds=4, list_price=D('30'))), D('29'))
 
     def test_allowed_price_never_below_odd_floor(self):
         p = policy('2455', rounds=4)
@@ -301,7 +317,9 @@ class PipelineTests(unittest.TestCase):
 
     def test_bargain_rounds_and_prompt(self):
         prompts = [self.turn('能便宜点吗').prompt_state for _ in range(4)]
-        self.assertIn('本轮最多可让到 2640 元', prompts[0])
+        self.assertIn('本轮先不让价，坚持挂牌价 2699 元', prompts[0])
+        self.assertIn('不低于 2570 元', prompts[1])   # 2699×0.95=2564.05，≥500 按 10 元取整
+        self.assertNotIn('本轮最多可让到', prompts[1])
         self.assertIn('本轮最多可让到 2500 元', prompts[2])
         self.assertIn('议价次数已用完', prompts[3])
         self.assertEqual(BargainStore(self.db).get_rounds('acc', 'chat1', 'item1'), 4)

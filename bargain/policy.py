@@ -47,15 +47,41 @@ def _ceil_price(value: Decimal, list_price: Decimal) -> Decimal:
     return Decimal(math.ceil(value / step) * step)
 
 
-def allowed_price(policy: ItemPolicy, bargain_round: int) -> Optional[Decimal]:
-    """第 bargain_round 次砍价时最多让到的价格。逐轮线性放宽，最后一轮才到底价；超过轮数后停在底价。"""
+HOLD_ROUNDS = 2              # 前几次砍价不让价，只诉苦
+HOLD_ACCEPT_RATIO = Decimal('0.95')   # 不让价的轮次里，买家报价不低于挂牌价的这个比例就直接答应
+
+
+def hold_rounds(policy: ItemPolicy) -> int:
+    """不让价的轮数；至少留一轮让到底价。"""
+    return max(0, min(HOLD_ROUNDS, policy.max_rounds - 1))
+
+
+def is_hold_round(policy: ItemPolicy, bargain_round: int) -> bool:
+    return 1 <= bargain_round <= hold_rounds(policy)
+
+
+def hold_accept_price(policy: ItemPolicy) -> Optional[Decimal]:
+    """不让价的轮次里，买家报价不低于这个数可以直接答应（不低于底价）。"""
     if policy.list_price is None or policy.floor is None:
         return None
-    if bargain_round <= 0:
+    price = _ceil_price(policy.list_price * HOLD_ACCEPT_RATIO, policy.list_price)
+    return min(max(price, policy.floor), policy.list_price)
+
+
+def allowed_price(policy: ItemPolicy, bargain_round: int) -> Optional[Decimal]:
+    """第 bargain_round 次砍价时最多让到的价格。
+
+    前 HOLD_ROUNDS 次不让（坚持挂牌价）；之后逐轮线性放宽，第 max_rounds 次到底价；超过后停在底价。
+    """
+    if policy.list_price is None or policy.floor is None:
+        return None
+    hold = hold_rounds(policy)
+    if bargain_round <= hold:
         return policy.list_price
-    r = min(bargain_round, policy.max_rounds)
+    steps = policy.max_rounds - hold
+    r = min(bargain_round - hold, steps)
     gap = policy.list_price - policy.floor
-    exact = policy.list_price - gap * r / policy.max_rounds
+    exact = policy.list_price - gap * r / steps
     price = _ceil_price(exact, policy.list_price)
     price = min(price, policy.list_price)
     # 取整后可能低于底价（底价不是整十时不会，但防一手）

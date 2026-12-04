@@ -26,7 +26,7 @@
             el('editItemFreeShipping').value = s.free_shipping ? '1' : '0';
             el('editItemBargainHint').textContent =
                 `挂牌价 ${money(data.list_price)}；当前生效底价 ${money(data.effective_floor)}` +
-                `（${data.floor_is_custom ? '逐件填写' : '按账号设置推算'}），最多议价 ${data.effective_max_rounds} 轮。底价只给程序把关，不会告诉 AI。`;
+                `（${data.floor_is_custom ? '逐件填写' : '按账号设置推算'}），第 ${data.effective_max_rounds} 次砍价让到底价（前 2 次只诉苦不让价）。底价只给程序把关，不会告诉 AI。`;
         } catch (e) {
             console.error('读取议价设置失败', e);
         }
