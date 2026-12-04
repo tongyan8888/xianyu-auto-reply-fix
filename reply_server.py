@@ -1272,6 +1272,10 @@ if CAPTCHA_ROUTER_AVAILABLE:
 else:
     logger.warning("⚠️ 刮刮乐远程控制路由未注册")
 
+# 商品议价设置、账号议价规则（bargain/）
+from bargain.api import build_router as build_bargain_router
+app.include_router(build_bargain_router(get_current_user, db_manager))
+
 # 初始化文件日志收集器
 setup_file_logging()
 

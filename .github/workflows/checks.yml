@@ -1,0 +1,42 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      # reply_server 导入时会检查 Node.js 安全版本
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: |
+          grep -vE '^(nuitka|ordered-set|zstandard)' requirements.txt > /tmp/requirements-ci.txt
+          python -m pip install --upgrade pip
+          pip install -r /tmp/requirements-ci.txt pytest mypy
+
+      - name: Type check (bargain)
+        run: mypy bargain --ignore-missing-imports --follow-imports=silent --python-version 3.11
+
+      - name: Unit tests (bargain)
+        run: python -m pytest tests/test_bargain.py -q
+
+      - name: Full regression suite
+        run: python tests/run_isolated.py

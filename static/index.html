@@ -5149,6 +5149,7 @@
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
+  <script src="/static/js/bargain.js?v=1.0.0"></script>
 
   <!-- 默认回复管理模态框 -->
   <div class="modal fade" id="defaultReplyModal" tabindex="-1" aria-labelledby="defaultReplyModalLabel" aria-hidden="true">
@@ -5288,6 +5289,30 @@
                 <label class="form-label">商品ID</label>
                 <input type="text" class="form-control" id="editItemIdDisplay" readonly>
               </div>
+            </div>
+
+            <div class="border rounded p-3 mb-3">
+              <div class="fw-semibold mb-2"><i class="bi bi-cash-coin me-1"></i>议价设置</div>
+              <div class="row g-2">
+                <div class="col-12 col-md-4">
+                  <label for="editItemFloorPrice" class="form-label">底价（元）</label>
+                  <input type="number" class="form-control" id="editItemFloorPrice" min="0" step="0.01" inputmode="decimal"
+                         placeholder="留空按账号设置推算">
+                </div>
+                <div class="col-6 col-md-4">
+                  <label for="editItemMaxRounds" class="form-label">最多议价轮数</label>
+                  <input type="number" class="form-control" id="editItemMaxRounds" min="1" max="20" inputmode="numeric"
+                         placeholder="留空用账号设置">
+                </div>
+                <div class="col-6 col-md-4">
+                  <label for="editItemFreeShipping" class="form-label">运费</label>
+                  <select class="form-select" id="editItemFreeShipping">
+                    <option value="0">不包邮</option>
+                    <option value="1">包邮</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-text" id="editItemBargainHint"></div>
             </div>
 
             <div class="mb-3">
@@ -5485,6 +5510,45 @@
                     <small class="form-text text-muted mt-2 d-block">超过轮数后自动保持底线回复</small>
                   </div>
                 </div>
+                <small class="form-text text-muted d-block mt-2">没在商品里单独填底价的，按"售价减百分比"和"售价减金额"中较高者作底价。</small>
+
+                <hr>
+                <h6 class="mb-2"><i class="bi bi-shield-check me-2"></i>议价把关与买家风控</h6>
+                <div class="row g-2">
+                  <div class="col-12 col-md-4">
+                    <label for="bargainGoodsType" class="form-label">主要卖</label>
+                    <select class="form-select" id="bargainGoodsType">
+                      <option value="physical">二手实物</option>
+                      <option value="virtual">虚拟商品</option>
+                    </select>
+                  </div>
+                  <div class="col-6 col-md-4">
+                    <label for="bargainHandoffMinutes" class="form-label">转人工后暂停AI（分钟）</label>
+                    <input type="number" class="form-control" id="bargainHandoffMinutes" min="1" max="1440" value="120">
+                  </div>
+                  <div class="col-6 col-md-4 d-flex align-items-end">
+                    <div class="form-check form-switch mb-2">
+                      <input class="form-check-input" type="checkbox" id="bargainRiskEnabled" checked>
+                      <label class="form-check-label" for="bargainRiskEnabled">买家风控（红灯停回+通知）</label>
+                    </div>
+                  </div>
+                  <div class="col-12 col-md-6">
+                    <label for="bargainFloorRefusal" class="form-label">报价低于底价被拦下时发</label>
+                    <input type="text" class="form-control" id="bargainFloorRefusal" maxlength="200">
+                  </div>
+                  <div class="col-12 col-md-6">
+                    <label for="bargainRefundPhysical" class="form-label">买家问退换时（实物）</label>
+                    <input type="text" class="form-control" id="bargainRefundPhysical" maxlength="300">
+                  </div>
+                  <div class="col-12 col-md-6">
+                    <label for="bargainDiversionKeywords" class="form-label">防导流词（一行一个，AI回复含这些词整句换掉）</label>
+                    <textarea class="form-control" id="bargainDiversionKeywords" rows="5"></textarea>
+                  </div>
+                  <div class="col-12 col-md-6">
+                    <label for="bargainPromiseKeywords" class="form-label">承诺拦截词（一行一个，AI回复含这些词拦下并转人工）</label>
+                    <textarea class="form-control" id="bargainPromiseKeywords" rows="5"></textarea>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -5531,7 +5595,7 @@
                     </div>
                     <small class="form-text text-muted d-block mb-2">物流、售后、商品介绍等其他咨询的回复策略</small>
                     <textarea class="form-control ai-prompt-textarea" id="promptDefault" rows="3"
-                              placeholder="【一般咨询】&#10;基于商品信息回答物流、售后等问题。&#10;如果问题超出商品信息范围，回复：&quot;等等，这个我需要看一看&quot;&#10;如果客户明确询问退款，回复：&quot;虚拟产品，一旦发出是不可以退款的&quot;"></textarea>
+                              placeholder="【一般咨询】&#10;基于商品信息回答物流、售后等问题。&#10;如果问题超出商品信息范围，回复：&quot;等等，这个我需要看一看&quot;&#10;如果客户明确询问退款，回复：&quot;{refund_reply}&quot;（按上面"主要卖"自动填）"></textarea>
                   </div>
                 </div>
               </div>

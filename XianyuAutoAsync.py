@@ -10625,7 +10625,8 @@ class XianyuLive:
                 cookie_id=self.cookie_id,
                 user_id=send_user_id,
                 item_id=item_id,
-                skip_wait=True  # 跳过内部等待，因为外部已实现防抖
+                skip_wait=True,  # 跳过内部等待，因为外部已实现防抖
+                buyer_name=send_user_name,
             )
 
             if reply:
@@ -16453,6 +16454,7 @@ class XianyuLive:
             chat_id: 聊天ID
             msg_time: 消息时间
         """
+        ai_attempted = False
         try:
             # 自动回复消息
             if not AUTO_REPLY.get('enabled', True):
@@ -16527,6 +16529,7 @@ class XianyuLive:
                         elif AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
+                            ai_attempted = True
                             reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id)
                             if reply:
                                 reply_source = 'AI'
@@ -16624,6 +16627,14 @@ class XianyuLive:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】【系统】未找到匹配的回复规则，不回复")
         except Exception as e:
             logger.error(f"处理聊天消息回复时发生错误: {self._safe_str(e)}")
+        finally:
+            if ai_attempted:
+                # AI 本轮触发了转人工（底价拦截、兜底话术、买家要下单）：回复发出后再暂停这个买家+商品的 AI
+                try:
+                    from ai_reply_engine import ai_reply_engine
+                    await asyncio.to_thread(ai_reply_engine.apply_pending_handoff, self.cookie_id, send_user_id, item_id)
+                except Exception as e:
+                    logger.warning(f"【{self.cookie_id}】转人工暂停AI失败: {self._safe_str(e)}")
 
     async def handle_message(self, message_data, websocket, msg_id="unknown"):
         """处理所有类型的消息"""
