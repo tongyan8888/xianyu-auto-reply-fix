@@ -73,7 +73,7 @@ async def _start_playwright():
 
 async def qrcode_login_browser(
     *,
-    timeout: float = 180.0,
+    timeout: float = 240.0,
     on_qr_url: Optional[Callable[[str], None]] = None,
     on_status: Optional[Callable[[str], None]] = None,
     proxy: Optional[str] = None,
@@ -96,6 +96,7 @@ async def qrcode_login_browser(
         "status": "",
         "confirm_url": None,
         "confirmed": False,
+        "polls": 0,
     }
     pending: set = set()
 
@@ -111,6 +112,7 @@ async def qrcode_login_browser(
                     _safe_call(on_qr_url, code, "on_qr_url")
             elif "passport.goofish.com/newlogin/qrcode/query.do" in url:
                 data = ((await resp.json()).get("content") or {}).get("data") or {}
+                state["polls"] += 1
                 status = str(data.get("qrCodeStatus") or "").upper()
                 if status and status != state["status"]:
                     state["status"] = status
@@ -168,6 +170,9 @@ async def qrcode_login_browser(
                 raise TimeoutError(f"二维码状态 {state['status']}，请重新扫码")
             await asyncio.sleep(0.3)
         if not state["confirmed"]:
+            logger.warning(
+                f"浏览器扫码：等待确认超时 最后状态={state['status'] or '无'} 收到状态查询={state['polls']}次"
+            )
             raise TimeoutError("扫码超时，未完成登录")
 
         # 3) 选「保持登录」：在 passport 页面里 POST 确认地址（等同点「保持」按钮）
@@ -236,12 +241,13 @@ async def qrcode_login_browser(
     finally:
         for task in list(pending):
             task.cancel()
+        # Docker 里 browser.close()/playwright.stop() 偶尔会一直不返回，加时限，避免扫码会话卡死
         try:
             if browser:
-                await browser.close()
-        except Exception:
-            pass
+                await asyncio.wait_for(browser.close(), timeout=10)
+        except Exception as exc:
+            logger.warning(f"浏览器扫码：关闭浏览器超时或失败: {exc!r}")
         try:
-            await playwright.stop()
-        except Exception:
-            pass
+            await asyncio.wait_for(playwright.stop(), timeout=10)
+        except Exception as exc:
+            logger.warning(f"浏览器扫码：关闭 Playwright 超时或失败: {exc!r}")

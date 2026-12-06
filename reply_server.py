@@ -7036,7 +7036,7 @@ async def _run_qr_login_lite(session_id: str, current_user: Dict[str, Any]):
         # 浏览器起不来或没出二维码时，退回纯 HTTP 的轻量扫码。
         try:
             cookies, acct = await qrcode_login_browser(
-                timeout=180.0,
+                timeout=240.0,
                 qr_wait_timeout=35.0,
                 on_qr_url=_on_qr_url,
                 on_status=_on_status,
