@@ -233,6 +233,7 @@ def qrcode_login_lite(
 
     deadline = time.time() + timeout
     login_token: Optional[str] = None
+    keep_login_url = ""
     last_status = ""
 
     while time.time() < deadline:
@@ -267,6 +268,10 @@ def qrcode_login_lite(
 
         if status == "CONFIRMED":
             login_token = qdata.get("token") or qdata.get("lgToken")
+            # 网页版会弹「保持登录状态」框；选「保持」= POST dialogConfirmLoginUrl，
+            # 响应才下发长登录票据 havana_lgc2_77（否则登录态约 24 小时过期）
+            dyn = ((qdata.get("feedbackPayload") or {}).get("dynamicUrl")) or {}
+            keep_login_url = dyn.get("dialogConfirmLoginUrl") or ""
             break
         if status == "EXPIRED":
             raise TimeoutError("二维码已过期，请重新调用 qrcode_login_lite()")
@@ -275,6 +280,28 @@ def qrcode_login_lite(
 
     if not login_token and not s.cookies.get("unb"):
         raise TimeoutError("扫码超时，未完成登录")
+
+    # ── 5a. 选「保持登录」（闲鱼给了确认地址时） ──
+    if keep_login_url:
+        try:
+            keep_resp = s.post(
+                keep_login_url,
+                data={"deviceId": "", "pageTraceId": ""},
+                headers={
+                    **_PASSPORT_HEADERS,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": "https://passport.goofish.com",
+                    "Referer": "https://passport.goofish.com/mini_login.htm",
+                },
+                timeout=10,
+            )
+            got = bool(s.cookies.get("havana_lgc2_77"))
+            logger.info(f"已选择保持登录 status={keep_resp.status_code} 长登录票据={'有' if got else '无'}")
+        except Exception:
+            logger.exception("选择保持登录失败")
+        login_token = None  # token 已被保持登录确认消费
+    else:
+        logger.warning("扫码确认结果里没有「保持登录」选项，本次登录态约 24 小时有效")
 
     # ── 5. 用 login_token 完成登录（部分批次需要） ──
     if login_token:

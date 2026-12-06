@@ -38,6 +38,7 @@ from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
 from utils.qr_login_lite import qrcode_login_lite
+from utils.qr_login_browser import qrcode_login_browser, QRLoginBrowserUnavailable
 from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
 from utils.item_pagination import MAX_ITEM_LIST_PAGE_SIZE
@@ -7031,14 +7032,29 @@ async def _run_qr_login_lite(session_id: str, current_user: Dict[str, Any]):
         # EXPIRED / 异常字符串：让 qrcode_login_lite 抛 TimeoutError，由 finally 收口
 
     try:
-        cookies, acct = await asyncio.to_thread(
-            qrcode_login_lite,
-            poll_interval=3.0,
-            timeout=180.0,
-            show_qrcode_in_terminal=False,
-            on_qr_url=_on_qr_url,
-            on_status=_on_status,
-        )
+        # 先用无头浏览器扫码：能自动选「保持登录」拿到 havana_lgc2_77，登录态不再一天一过期。
+        # 浏览器起不来或没出二维码时，退回纯 HTTP 的轻量扫码。
+        try:
+            cookies, acct = await qrcode_login_browser(
+                timeout=180.0,
+                qr_wait_timeout=35.0,
+                on_qr_url=_on_qr_url,
+                on_status=_on_status,
+            )
+            if not acct.get('long_login'):
+                log_with_user('warning', "浏览器扫码成功但没拿到长登录票据，约24小时后需重新扫码", current_user)
+        except QRLoginBrowserUnavailable as browser_exc:
+            log_with_user('warning', f"浏览器扫码不可用，改用轻量扫码: {browser_exc}", current_user)
+            state['qr_data_url'] = None
+            state['state'] = 'pending'
+            cookies, acct = await asyncio.to_thread(
+                qrcode_login_lite,
+                poll_interval=3.0,
+                timeout=180.0,
+                show_qrcode_in_terminal=False,
+                on_qr_url=_on_qr_url,
+                on_status=_on_status,
+            )
         cookie_str = '; '.join(f"{k}={v}" for k, v in cookies.items())
         info = await process_qr_login_cookies(cookie_str, acct.get('unb', ''), current_user)
         merged = {**acct, **(info or {})}
@@ -7078,8 +7094,8 @@ async def generate_qr_code_lite(current_user: Dict[str, Any] = Depends(get_curre
 
         asyncio.create_task(_run_qr_login_lite(session_id, current_user))
 
-        # 等 build_initial_cookies + node tfstk + mini_login + generate.do 出二维码
-        deadline = time.time() + 30
+        # 等出二维码：浏览器扫码（启动浏览器+打开登录页，最多约35秒），不行再退回轻量扫码
+        deadline = time.time() + 75
         while time.time() < deadline:
             st = qr_lite_sessions[session_id]
             if st.get('qr_data_url') or st.get('error_message') or st.get('finished'):
@@ -7090,7 +7106,7 @@ async def generate_qr_code_lite(current_user: Dict[str, Any] = Depends(get_curre
         if st.get('error_message'):
             return {'success': False, 'message': st['error_message']}
         if not st.get('qr_data_url'):
-            return {'success': False, 'message': '生成二维码超时（>30s），可能 node/网络异常'}
+            return {'success': False, 'message': '生成二维码超时（>75s），可能浏览器/node/网络异常'}
 
         log_with_user('info', f"轻量扫码登录二维码生成成功: {session_id}", current_user)
         return {

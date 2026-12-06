@@ -1,0 +1,52 @@
+"""长登录票据（havana_lgc2_77）续登录：过期时先走浏览器静默续登录，再考虑密码登录。"""
+import asyncio
+import unittest
+from unittest import mock
+
+from XianyuAutoAsync import XianyuLive
+
+
+def _make_live(cookies_str: str) -> XianyuLive:
+    live = XianyuLive.__new__(XianyuLive)
+    live.cookie_id = "test_account"
+    live.cookies_str = cookies_str
+    live.last_session_keepalive_error_message = None
+    return live
+
+
+class LongLoginRenewTest(unittest.TestCase):
+    def test_skips_without_long_login_ticket(self):
+        live = _make_live("unb=1; cookie2=old; sgcookie=s")
+        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live.keep_session_alive = mock.AsyncMock(return_value=True)
+
+        result = asyncio.run(live._try_long_login_browser_renew("Session过期"))
+
+        self.assertFalse(result)
+        live._refresh_cookies_via_browser.assert_not_called()
+        live.keep_session_alive.assert_not_called()
+
+    def test_renews_with_ticket_and_verifies_session(self):
+        live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
+
+        async def _refresh(triggered_by_refresh_token=False):
+            self.assertFalse(triggered_by_refresh_token)  # 不在刷新函数里重启实例，由调用方接着重试
+            live.cookies_str = "unb=1; cookie2=new; havana_lgc2_77=ticket"
+            return True
+
+        live._refresh_cookies_via_browser = _refresh
+        live.keep_session_alive = mock.AsyncMock(return_value=True)
+
+        self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        live.keep_session_alive.assert_awaited_once()
+
+    def test_reports_failure_when_session_still_invalid(self):
+        live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
+        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live.keep_session_alive = mock.AsyncMock(return_value=False)
+
+        self.assertFalse(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+
+
+if __name__ == "__main__":
+    unittest.main()

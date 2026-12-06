@@ -8640,6 +8640,37 @@ class XianyuLive:
             # 发送Cookie更新失败通知
             await self.send_token_refresh_notification(f"Cookie更新失败: {str(e)}", "cookie_update_failed")
 
+    async def _try_long_login_browser_renew(self, trigger_reason: str = "") -> bool:
+        """登录态过期时，用长登录票据 havana_lgc2_77 让浏览器静默续登录。
+
+        闲鱼网页打开时会调 passport silentHasLogin.do，带着长登录票据就能换回新的 cookie2，
+        不需要账号密码，也不需要重新扫码。续完用轻量保活接口确认登录态真的恢复了。
+        """
+        if not trans_cookies(self.cookies_str).get('havana_lgc2_77'):
+            logger.info(f"【{self.cookie_id}】没有长登录票据 havana_lgc2_77，跳过浏览器续登录")
+            return False
+
+        logger.warning(f"【{self.cookie_id}】{trigger_reason}：有长登录票据，尝试浏览器静默续登录...")
+        old_cookie2 = trans_cookies(self.cookies_str).get('cookie2', '')
+        try:
+            refreshed = await self._refresh_cookies_via_browser(triggered_by_refresh_token=False)
+        except Exception as e:
+            logger.warning(f"【{self.cookie_id}】浏览器续登录异常: {self._safe_str(e)}")
+            return False
+        if not refreshed:
+            logger.warning(f"【{self.cookie_id}】浏览器续登录没有拿到可用Cookie")
+            return False
+
+        new_cookie2 = trans_cookies(self.cookies_str).get('cookie2', '')
+        logger.info(f"【{self.cookie_id}】浏览器续登录完成，cookie2{'已更换' if new_cookie2 != old_cookie2 else '未变化'}，验证登录态...")
+        if await self.keep_session_alive():
+            logger.info(f"【{self.cookie_id}】✅ 长登录票据续登录成功，无需扫码")
+            return True
+        logger.warning(
+            f"【{self.cookie_id}】浏览器续登录后登录态仍无效: {self.last_session_keepalive_error_message}"
+        )
+        return False
+
     async def _try_password_login_refresh(
         self,
         trigger_reason: str = "令牌/Session过期",
@@ -8846,10 +8877,26 @@ class XianyuLive:
                     )
                 return True
             
+            # 有长登录票据（扫码时选了「保持登录」）就先用浏览器静默续登录，不需要密码也不需要扫码
+            if await self._try_long_login_browser_renew(trigger_reason):
+                self.last_token_refresh_error_message = None
+                if refresh_risk_log_id:
+                    self._update_risk_log(
+                        refresh_risk_log_id,
+                        session_id=risk_session_id,
+                        trigger_scene=trigger_scene,
+                        result_code='long_login_renewed',
+                        processing_status='success',
+                        processing_result='长登录票据续登录成功',
+                        duration_ms=max(0, int((time.time() - risk_log_started_at) * 1000)),
+                        event_meta=self._build_risk_event_meta(trigger_scene=trigger_scene, extra=base_event_meta),
+                    )
+                return True
+
             username = account_info.get('username', '')
             password = account_info.get('password', '')
             show_browser = account_info.get('show_browser', False)
-            
+
             # 检查是否配置了用户名和密码
             if not username or not password:
                 logger.warning(f"【{self.cookie_id}】未配置用户名或密码，跳过密码登录刷新")
