@@ -11,6 +11,7 @@ def _make_live(cookies_str: str) -> XianyuLive:
     live.cookie_id = "test_account"
     live.cookies_str = cookies_str
     live.last_session_keepalive_error_message = None
+    live.LONG_LOGIN_RENEW_RETRY_WAIT = 0
     return live
 
 
@@ -46,6 +47,41 @@ class LongLoginRenewTest(unittest.TestCase):
         live.keep_session_alive = mock.AsyncMock(return_value=False)
 
         self.assertFalse(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        self.assertEqual(live._refresh_cookies_via_browser.await_count, 3)
+        self.assertEqual(live.keep_session_alive.await_count, 3)
+
+    def test_retries_until_silent_login_completes(self):
+        """12-07 实测：第一次浏览器太快没等到静默登录，第二次 sgcookie 换了才成功，cookie2 不变。"""
+        live = _make_live("unb=1; cookie2=same; sgcookie=old; havana_lgc2_77=ticket")
+        calls = {"n": 0}
+
+        async def _refresh(triggered_by_refresh_token=False):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                live.cookies_str = (
+                    "unb=1; cookie2=same; sgcookie=new; havana_lgc2_77=ticket; last_u_xianyu_xianyu_sdkSilent=1"
+                )
+            return True
+
+        async def _keepalive():
+            return "sgcookie=new" in live.cookies_str
+
+        live._refresh_cookies_via_browser = _refresh
+        live.keep_session_alive = _keepalive
+
+        with mock.patch("XianyuAutoAsync.asyncio.sleep", new=mock.AsyncMock()) as sleep:
+            self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        self.assertEqual(calls["n"], 2)
+        sleep.assert_awaited_once()
+
+    def test_retries_after_browser_exception(self):
+        live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
+        live._refresh_cookies_via_browser = mock.AsyncMock(side_effect=[RuntimeError("boom"), True])
+        live.keep_session_alive = mock.AsyncMock(return_value=True)
+
+        self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        self.assertEqual(live._refresh_cookies_via_browser.await_count, 2)
+        live.keep_session_alive.assert_awaited_once()
 
 
 if __name__ == "__main__":

@@ -8651,24 +8651,38 @@ class XianyuLive:
             return False
 
         logger.warning(f"【{self.cookie_id}】{trigger_reason}：有长登录票据，尝试浏览器静默续登录...")
-        old_cookie2 = trans_cookies(self.cookies_str).get('cookie2', '')
-        try:
-            refreshed = await self._refresh_cookies_via_browser(triggered_by_refresh_token=False)
-        except Exception as e:
-            logger.warning(f"【{self.cookie_id}】浏览器续登录异常: {self._safe_str(e)}")
-            return False
-        if not refreshed:
-            logger.warning(f"【{self.cookie_id}】浏览器续登录没有拿到可用Cookie")
-            return False
-
-        new_cookie2 = trans_cookies(self.cookies_str).get('cookie2', '')
-        logger.info(f"【{self.cookie_id}】浏览器续登录完成，cookie2{'已更换' if new_cookie2 != old_cookie2 else '未变化'}，验证登录态...")
-        if await self.keep_session_alive():
-            logger.info(f"【{self.cookie_id}】✅ 长登录票据续登录成功，无需扫码")
-            return True
-        logger.warning(
-            f"【{self.cookie_id}】浏览器续登录后登录态仍无效: {self.last_session_keepalive_error_message}"
-        )
+        # 12-07 实测：网页的静默登录是异步的，第一次打开页面约 5 秒就收 Cookie 时常常还没完成
+        # （sgcookie 没变、登录态仍过期）；10 分钟后再开一次浏览器就成功了（sgcookie 更换、
+        # 多出 last_u_xianyu_xianyu_sdkSilent，cookie2 不变）。所以失败后等一会儿再开浏览器重试。
+        attempts = max(1, int(getattr(self, 'LONG_LOGIN_RENEW_ATTEMPTS', 3)))
+        wait_seconds = float(getattr(self, 'LONG_LOGIN_RENEW_RETRY_WAIT', 25))
+        for attempt in range(1, attempts + 1):
+            before = trans_cookies(self.cookies_str)
+            try:
+                refreshed = await self._refresh_cookies_via_browser(triggered_by_refresh_token=False)
+            except Exception as e:
+                refreshed = False
+                logger.warning(f"【{self.cookie_id}】浏览器续登录异常(第{attempt}/{attempts}次): {self._safe_str(e)}")
+            if refreshed:
+                after = trans_cookies(self.cookies_str)
+                changed = [k for k in ('cookie2', 'sgcookie') if after.get(k, '') != before.get(k, '')]
+                silent = 'last_u_xianyu_xianyu_sdkSilent' in after
+                logger.info(
+                    f"【{self.cookie_id}】浏览器续登录完成(第{attempt}/{attempts}次)，"
+                    f"变化字段: {','.join(changed) or '无'}，静默登录标记: {'有' if silent else '无'}，验证登录态..."
+                )
+                if await self.keep_session_alive():
+                    logger.info(f"【{self.cookie_id}】✅ 长登录票据续登录成功，无需扫码")
+                    return True
+                logger.warning(
+                    f"【{self.cookie_id}】浏览器续登录后登录态仍无效(第{attempt}/{attempts}次): "
+                    f"{self.last_session_keepalive_error_message}"
+                )
+            else:
+                logger.warning(f"【{self.cookie_id}】浏览器续登录没有拿到可用Cookie(第{attempt}/{attempts}次)")
+            if attempt < attempts:
+                logger.info(f"【{self.cookie_id}】{wait_seconds:.0f} 秒后再开浏览器重试续登录...")
+                await asyncio.sleep(wait_seconds)
         return False
 
     async def _try_password_login_refresh(
