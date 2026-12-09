@@ -83,6 +83,38 @@ class LongLoginRenewTest(unittest.TestCase):
         self.assertEqual(live._refresh_cookies_via_browser.await_count, 2)
         live.keep_session_alive.assert_awaited_once()
 
+    def test_failure_starts_alert_grace_and_success_clears_it(self):
+        """12-08 实测：续登录 70 分钟后才自己成功，宽限期内不该推告警。"""
+        live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
+        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live.keep_session_alive = mock.AsyncMock(return_value=False)
+
+        self.assertEqual(live._long_login_renew_grace_remaining(), 0)
+        self.assertFalse(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        first_fail = live._long_login_renew_fail_since
+        self.assertIsNotNone(first_fail)
+        self.assertGreater(live._long_login_renew_grace_remaining(), 89 * 60)
+
+        # 再失败一轮，起点不变
+        self.assertFalse(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        self.assertEqual(live._long_login_renew_fail_since, first_fail)
+
+        # 超过 90 分钟就该告警
+        live._long_login_renew_fail_since = first_fail - 91 * 60
+        self.assertEqual(live._long_login_renew_grace_remaining(), 0)
+
+        # 成功后清零
+        live.keep_session_alive = mock.AsyncMock(return_value=True)
+        self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
+        self.assertIsNone(live._long_login_renew_fail_since)
+        self.assertEqual(live._long_login_renew_grace_remaining(), 0)
+
+    def test_no_grace_without_long_login_ticket(self):
+        live = _make_live("unb=1; cookie2=old")
+        import time as _t
+        live._long_login_renew_fail_since = _t.time()
+        self.assertEqual(live._long_login_renew_grace_remaining(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

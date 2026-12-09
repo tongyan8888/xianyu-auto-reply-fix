@@ -8672,7 +8672,10 @@ class XianyuLive:
                     f"变化字段: {','.join(changed) or '无'}，静默登录标记: {'有' if silent else '无'}，验证登录态..."
                 )
                 if await self.keep_session_alive():
-                    logger.info(f"【{self.cookie_id}】✅ 长登录票据续登录成功，无需扫码")
+                    fail_since = getattr(self, '_long_login_renew_fail_since', None)
+                    self._long_login_renew_fail_since = None
+                    extra = f"（距第一次失败 {int((time.time() - fail_since) // 60)} 分钟）" if fail_since else ""
+                    logger.info(f"【{self.cookie_id}】✅ 长登录票据续登录成功，无需扫码{extra}")
                     return True
                 logger.warning(
                     f"【{self.cookie_id}】浏览器续登录后登录态仍无效(第{attempt}/{attempts}次): "
@@ -8683,7 +8686,21 @@ class XianyuLive:
             if attempt < attempts:
                 logger.info(f"【{self.cookie_id}】{wait_seconds:.0f} 秒后再开浏览器重试续登录...")
                 await asyncio.sleep(wait_seconds)
+        if not getattr(self, '_long_login_renew_fail_since', None):
+            self._long_login_renew_fail_since = time.time()
         return False
+
+    # 长登录续登录失败后，这么久之内继续自动重试、不推告警（秒）。
+    # 12-07 实测 9 分钟后自己续上，12-08 实测 70 分钟后自己续上。
+    LONG_LOGIN_ALERT_GRACE = 90 * 60
+
+    def _long_login_renew_grace_remaining(self) -> float:
+        """长登录续登录还在宽限期内时返回剩余秒数，否则返回 0。"""
+        fail_since = getattr(self, '_long_login_renew_fail_since', None)
+        if not fail_since or not trans_cookies(self.cookies_str).get('havana_lgc2_77'):
+            return 0
+        grace = float(getattr(self, 'LONG_LOGIN_ALERT_GRACE', 90 * 60))
+        return max(0.0, grace - (time.time() - fail_since))
 
     async def _try_password_login_refresh(
         self,
@@ -8915,10 +8932,17 @@ class XianyuLive:
             if not username or not password:
                 logger.warning(f"【{self.cookie_id}】未配置用户名或密码，跳过密码登录刷新")
                 self.last_token_refresh_error_message = "未配置用户名或密码，无法自动刷新Cookie"
-                await self.send_token_refresh_notification(
-                    f"检测到{trigger_reason}，但未配置用户名或密码，无法自动刷新Cookie",
-                    "no_credentials"
-                )
+                grace_left = self._long_login_renew_grace_remaining()
+                if grace_left > 0:
+                    logger.warning(
+                        f"【{self.cookie_id}】长登录续登录暂未成功，之后继续自动重试；"
+                        f"{int(grace_left // 60) + 1} 分钟内仍没恢复才推送告警"
+                    )
+                else:
+                    await self.send_token_refresh_notification(
+                        f"检测到{trigger_reason}，但未配置用户名或密码，无法自动刷新Cookie",
+                        "no_credentials"
+                    )
                 if refresh_risk_log_id:
                     self._update_risk_log(
                         refresh_risk_log_id,
@@ -10210,16 +10234,65 @@ class XianyuLive:
             await asyncio.sleep(0.5)
             return await self.get_item_info(item_id, retry_count + 1)
 
+    # 本账号商品ID快照（刷新在售列表得到）的有效期，秒
+    _OWN_ITEM_IDS_TTL = 600
+    # 刷新在售列表最多翻几页（每页20件）
+    _OWN_ITEM_LIST_MAX_PAGES = 10
+
+    async def _get_own_listed_item_ids(self):
+        """返回本账号在售商品ID集合（10分钟缓存）；列表拿不全时返回 None。
+
+        只查本账号自己的商品列表，不去查别人商品的详情，避免频繁请求触发闲鱼风控。
+        """
+        snapshot = getattr(self, '_own_item_ids_snapshot', None)
+        if snapshot and time.time() - snapshot[0] < self._OWN_ITEM_IDS_TTL:
+            return snapshot[1]
+
+        lock = getattr(self, '_own_item_ids_lock', None)
+        if lock is None:
+            lock = self._own_item_ids_lock = asyncio.Lock()
+        async with lock:
+            snapshot = getattr(self, '_own_item_ids_snapshot', None)
+            if snapshot and time.time() - snapshot[0] < self._OWN_ITEM_IDS_TTL:
+                return snapshot[1]
+
+            ids = set()
+            complete = False
+            try:
+                for page_number in range(1, self._OWN_ITEM_LIST_MAX_PAGES + 1):
+                    result = await self.get_item_list_info(
+                        page_number=page_number, page_size=20, fetch_item_details=False
+                    )
+                    if not isinstance(result, dict) or not result.get('success'):
+                        logger.warning(f"【{self.cookie_id}】刷新在售商品列表失败，无法判断商品归属: {result if not isinstance(result, dict) else result.get('error')}")
+                        return None
+                    items = result.get('items') or []
+                    ids.update(str(item.get('id', '')).strip() for item in items if item.get('id'))
+                    if result.get('has_next') is False or (result.get('has_next') is None and len(items) < 20):
+                        complete = True
+                        break
+            except Exception as e:
+                logger.warning(f"【{self.cookie_id}】刷新在售商品列表异常，无法判断商品归属: {self._safe_str(e)}")
+                return None
+
+            if not complete:
+                logger.warning(f"【{self.cookie_id}】在售商品超过 {self._OWN_ITEM_LIST_MAX_PAGES} 页，列表不完整，不据此判断商品归属")
+                return None
+            self._own_item_ids_snapshot = (time.time(), ids)
+            return ids
+
     async def _is_item_owned_by_self(self, item_id: str):
         """判断商品是否属于本账号，用于区分本账号在会话中的买家/卖家身份。
 
         Returns:
             True: 本账号的商品（自己是卖家）
             False: 别人的商品（本账号主动咨询/购买，自己是买家）
-            None: 无法判断（缺商品ID或接口失败）
-        判断顺序：内存缓存 -> 本地 item_info 表（只存本账号商品）-> 商品详情API比对卖家ID。
+            None: 无法判断（缺商品ID或在售列表拿不到）
+        判断顺序：内存缓存 -> 本地 item_info 表（只存本账号商品，含已售/下架）
+        -> 刷新本账号在售商品列表。不调用别人商品的详情接口。
         """
-        if not item_id:
+        item_id = str(item_id or '').strip()
+        if not item_id or item_id.startswith('auto_') or item_id in ('未知商品', 'unknown', 'None'):
             return None
 
         cache = getattr(self, '_item_ownership_cache', None)
@@ -10237,30 +10310,18 @@ class XianyuLive:
         except Exception as db_e:
             logger.debug(f"【{self.cookie_id}】查询本地商品归属失败: {self._safe_str(db_e)}")
 
-        # 本地没有：调商品详情接口比对卖家ID（结果缓存，避免重复请求）
-        try:
-            detail = await self.get_item_info(item_id)
-            data = (detail or {}).get('data') or {}
-            seller = data.get('sellerDO') or {}
-            seller_id = str(
-                seller.get('sellerId')
-                or seller.get('userId')
-                or (data.get('itemDO') or {}).get('sellerId')
-                or ''
-            ).strip()
-            if seller_id:
-                owned = seller_id == str(self.myid)
-                cache[item_id] = owned
-                if not owned:
-                    logger.info(
-                        f"【{self.cookie_id}】商品 {item_id} 属于卖家 {seller_id}，"
-                        f"本账号({self.myid})在该会话中是买家身份"
-                    )
-                return owned
-        except Exception as api_e:
-            logger.warning(f"【{self.cookie_id}】判断商品归属失败（默认放行）: {self._safe_str(api_e)}")
-
-        return None
+        # 本地没有：刷新本账号在售商品列表（新上架的商品会在这里补进数据库）
+        own_ids = await self._get_own_listed_item_ids()
+        if own_ids is None:
+            return None
+        owned = item_id in own_ids
+        cache[item_id] = owned
+        if not owned:
+            logger.info(
+                f"【{self.cookie_id}】商品 {item_id} 不在本账号商品库和在售列表中，"
+                f"本账号在该会话中是买家身份"
+            )
+        return owned
 
     def extract_item_id_from_message(self, message):
         """从消息中提取商品ID的辅助方法"""
@@ -17475,6 +17536,9 @@ class XianyuLive:
                 try:
                     if is_group_message:
                         logger.info(f"📱 检测到群组消息（sessionType=30），跳过消息通知")
+                    elif should_notify_message and await self._is_item_owned_by_self(item_id) is False:
+                        # 本账号在别人商品下当买家，对方（卖家）的消息不推通知
+                        logger.info(f"📱 商品 {item_id} 非本账号所有（本账号为买家身份），跳过消息通知")
                     elif should_notify_message:
                         await self.send_notification(send_user_name, send_user_id, send_message, item_id, chat_id)
                     else:
