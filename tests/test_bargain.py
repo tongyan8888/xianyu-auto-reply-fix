@@ -113,8 +113,17 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(classify('2000卖吗', LIST).offer, D('2000'))
         self.assertEqual(classify('能便宜100吗', LIST).offer, D('2599'))
 
+    def test_bargain_raise_offer(self):
+        # 12-11 充电器（挂45）买家原话：加价式还价也算一次砍价
+        i = classify('最多再加5块，35', D('45'))
+        self.assertTrue(i.bargain)
+        self.assertEqual(i.offer, D('35'))
+        for text in ['顶多加10块', '再加五块', '最多给2300', '心里价位2200']:
+            with self.subTest(text=text):
+                self.assertTrue(classify(text, LIST).bargain)
+
     def test_not_bargain(self):
-        for text in ['电池健康多少', '包邮吗', '有发票吗', '在吗', '屏幕有划痕吗']:
+        for text in ['电池健康多少', '包邮吗', '有发票吗', '在吗', '屏幕有划痕吗', '最多能放几天', '再加个数据线吗']:
             with self.subTest(text=text):
                 self.assertFalse(classify(text, LIST).bargain)
 
