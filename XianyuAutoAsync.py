@@ -1840,6 +1840,17 @@ class XianyuLive:
         else:
             return min(5 * self.connection_failures, 30)
 
+    def _notification_record_max_age(self, key: str, default_age: float) -> float:
+        """通知发送记录最少保留多久。
+
+        Token 类通知（key 以 token: 开头）的冷却是 token_refresh_notification_cooldown，
+        记录要保留到冷却结束；否则缓存清理会提前删掉记录，冷却形同虚设
+        （12-09 晚冷却写着 5 小时，实际每 35～45 分钟就推一次）。
+        """
+        if str(key).startswith('token:'):
+            return max(default_age, float(getattr(self, 'token_refresh_notification_cooldown', 0) or 0))
+        return default_age
+
     def _cleanup_instance_caches(self):
         """清理实例级别的缓存，防止内存泄漏"""
         try:
@@ -1850,7 +1861,7 @@ class XianyuLive:
             max_notification_age = 1800  # 30分钟（从3600优化）
             expired_notifications = [
                 key for key, last_time in self.last_notification_time.items()
-                if current_time - last_time > max_notification_age
+                if current_time - last_time > self._notification_record_max_age(key, max_notification_age)
             ]
             for key in expired_notifications:
                 del self.last_notification_time[key]
@@ -2082,7 +2093,7 @@ class XianyuLive:
         # 通知防重复机制
         self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
         self.notification_cooldown = 300  # 5分钟内不重复发送相同类型的通知
-        self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：3小时
+        self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：5小时
         self.notification_lock = asyncio.Lock()  # 通知防重复机制的异步锁
         self.pending_notification_keys = set()  # 记录发送中的通知，避免并发重复发送
 
@@ -8659,7 +8670,7 @@ class XianyuLive:
         for attempt in range(1, attempts + 1):
             before = trans_cookies(self.cookies_str)
             try:
-                refreshed = await self._refresh_cookies_via_browser(triggered_by_refresh_token=False)
+                refreshed = await self._long_login_browser_visit()
             except Exception as e:
                 refreshed = False
                 logger.warning(f"【{self.cookie_id}】浏览器续登录异常(第{attempt}/{attempts}次): {self._safe_str(e)}")
@@ -8690,9 +8701,172 @@ class XianyuLive:
             self._long_login_renew_fail_since = time.time()
         return False
 
+    # 浏览器续登录时，页面最多停留多久等静默登录完成（秒）。
+    LONG_LOGIN_VISIT_MAX_WAIT = 45
+    # 这些 Cookie 变了，说明网页真的做了静默登录（12-11 01:36 成功那次 sgcookie/csg/sdkSilent 都换了；
+    # 失败的几十次只有 cbc/tfstk 这类风控 Cookie 在变）。
+    LONG_LOGIN_SIGNAL_COOKIES = ('cookie2', 'sgcookie', 'csg', 'last_u_xianyu_xianyu_sdkSilent', '_tb_token_')
+
+    async def _long_login_browser_visit(self) -> bool:
+        """为长登录续登录专门开一次浏览器：打开闲鱼消息页，停留到静默登录完成再收 Cookie。
+
+        原来借用的 _refresh_cookies_via_browser 打开页面 5～8 秒就收 Cookie 关浏览器，
+        12-09～12-11 统计：每轮 3 次几乎都只换了 cbc/tfstk，要试几十次才碰上一次静默登录。
+        这里改成：
+          1. 打开 https://www.goofish.com/im，之后每 3 秒看一次 Cookie；
+          2. 约 10 秒还没动静，就在页面里用网页自己的 mtop 调一次 loginuser.get
+             （sessionOption=AutoLoginOnly，网页 SDK 遇到 Session 过期会自己做免登）；
+          3. 约 25 秒还没动静，刷新一次页面；
+          4. 登录相关 Cookie 变了就再等 3 秒收尾，最长停留 LONG_LOGIN_VISIT_MAX_WAIT 秒；
+          5. 记下页面里访问过的登录类地址和状态码，方便以后看日志判断。
+        只更新 Cookie 和数据库，不重启实例；登录态是否恢复由调用方用轻量保活判断。
+        """
+        playwright = None
+        browser = None
+        try:
+            playwright = await _start_playwright_safe(self.cookie_id)
+            if not playwright:
+                return False
+
+            browser_args = [
+                '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+                '--disable-accelerated-2d-canvas', '--no-first-run', '--no-zygote', '--disable-gpu',
+                '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+                '--disable-renderer-backgrounding', '--disable-features=TranslateUI',
+                '--disable-extensions', '--disable-default-apps', '--disable-sync', '--disable-translate',
+                '--hide-scrollbars', '--mute-audio', '--no-default-browser-check', '--no-pings',
+            ]
+            account_info = db_manager.get_cookie_details(self.cookie_id) or {}
+            browser = await playwright.chromium.launch(
+                headless=not bool(account_info.get('show_browser', False)),
+                args=browser_args,
+            )
+            context = await browser.new_context(
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                           '(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
+                viewport={'width': 1920, 'height': 1080},
+            )
+            before = dict(self.cookies or trans_cookies(self.cookies_str))
+            await context.add_cookies([
+                {'name': name, 'value': value, 'domain': '.goofish.com', 'path': '/'}
+                for name, value in before.items() if name
+            ])
+
+            page = await context.new_page()
+            login_hits = []
+
+            def _on_response(response):
+                try:
+                    url = response.url
+                    if re.search(r'passport|havana|silent|autologin|login\.do', url, re.I):
+                        login_hits.append(f"{response.status} {url.split('?', 1)[0][-80:]}")
+                except Exception:
+                    pass
+
+            page.on('response', _on_response)
+
+            try:
+                await page.goto('https://www.goofish.com/im', wait_until='domcontentloaded', timeout=20000)
+            except Exception as nav_e:
+                logger.warning(f"【{self.cookie_id}】续登录页面打开不完整，继续等待: {self._safe_str(nav_e)[:120]}")
+
+            max_wait = float(getattr(self, 'LONG_LOGIN_VISIT_MAX_WAIT', 45))
+            signal_names = getattr(self, 'LONG_LOGIN_SIGNAL_COOKIES', ())
+            started = time.time()
+            mtop_tried = reloaded = False
+            page_login = None
+            changed_signals = []
+            current = before
+            while True:
+                await asyncio.sleep(3)
+                elapsed = time.time() - started
+                current = {c['name']: c['value'] for c in await context.cookies()}
+                changed_signals = [k for k in signal_names if current.get(k) and current.get(k) != before.get(k)]
+                if changed_signals:
+                    await asyncio.sleep(3)  # 让后续 Set-Cookie 落地
+                    current = {c['name']: c['value'] for c in await context.cookies()}
+                    break
+                if elapsed >= max_wait:
+                    break
+                if not mtop_tried and elapsed >= 10:
+                    mtop_tried = True
+                    try:
+                        page_login = await page.evaluate(
+                            """() => new Promise((resolve) => {
+                                const m = window.lib && window.lib.mtop;
+                                if (!m || !m.request) { resolve('无mtop'); return; }
+                                const done = (r) => resolve(String((r && r.ret && r.ret[0]) || r || '').slice(0, 80));
+                                setTimeout(() => resolve('超时'), 12000);
+                                m.request({api: 'mtop.taobao.idlemessage.pc.loginuser.get', v: '1.0', data: {},
+                                           type: 'originaljson', dataType: 'json', sessionOption: 'AutoLoginOnly',
+                                           accountSite: 'xianyu'}).then(done, done);
+                            })"""
+                        )
+                    except Exception as eval_e:
+                        page_login = f"异常:{self._safe_str(eval_e)[:60]}"
+                elif not reloaded and elapsed >= 25:
+                    reloaded = True
+                    try:
+                        await page.reload(wait_until='domcontentloaded', timeout=15000)
+                    except Exception:
+                        pass
+
+            logger.info(
+                f"【{self.cookie_id}】续登录页面停留 {int(time.time() - started)} 秒，"
+                f"登录相关Cookie变化: {','.join(changed_signals) or '无'}，"
+                f"页面mtop: {page_login or '未调用'}，"
+                f"登录类请求: {'; '.join(login_hits[:6]) or '无'}"
+            )
+
+            merge_result = self.protected_merge_cookie_dicts(self.cookies, current)
+            if merge_result['missing_required_fields']:
+                logger.error(
+                    f"【{self.cookie_id}】续登录后Cookie缺失核心字段，不写回: {', '.join(merge_result['missing_required_fields'])}"
+                )
+                return False
+            self._set_runtime_cookie_state(
+                cookies_dict=merge_result['merged_cookies_dict'],
+                source="long_login_browser_visit",
+            )
+            await self.update_config_cookies()
+            return True
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】续登录浏览器访问失败: {self._safe_str(e)}")
+            return False
+        finally:
+            if browser or playwright:
+                try:
+                    await asyncio.wait_for(self._async_close_browser(browser, playwright), timeout=15.0)
+                except Exception as close_e:
+                    logger.warning(f"【{self.cookie_id}】续登录浏览器关闭超时/出错: {self._safe_str(close_e)}")
+
     # 长登录续登录失败后，这么久之内继续自动重试、不推告警（秒）。
     # 12-07 实测 9 分钟后自己续上，12-08 实测 70 分钟后自己续上。
     LONG_LOGIN_ALERT_GRACE = 90 * 60
+
+    # 宽限期内压住的告警类型：都是「登录态失效、自动恢复暂未成功」这一类，程序会继续自己重试。
+    # 需要本人动手的（人脸/短信验证、带验证链接或截图的）不压。
+    LONG_LOGIN_GRACE_HELD_ALERTS = frozenset({
+        "token_scheduled_refresh_failed",
+        "no_credentials",
+        "token_refresh_failed",
+        "token_refresh_exception",
+        "cookie_validation_failed",
+        "token_refresh",
+    })
+
+    def _should_hold_alert_for_long_login_grace(
+        self,
+        notification_type: str,
+        verification_url: Optional[str] = None,
+        attachment_path: Optional[str] = None,
+    ) -> bool:
+        """长登录续登录宽限期内，登录态失效类告警先不推（12-09/12-11 宽限期内照推了）。"""
+        if verification_url or attachment_path:
+            return False
+        if notification_type not in self.LONG_LOGIN_GRACE_HELD_ALERTS:
+            return False
+        return self._long_login_renew_grace_remaining() > 0
 
     def _long_login_renew_grace_remaining(self) -> float:
         """长登录续登录还在宽限期内时返回剩余秒数，否则返回 0。"""
@@ -10851,7 +11025,7 @@ class XianyuLive:
                     self.last_notification_time[notification_hash] = sent_time
                     expired_keys = [
                         key for key, timestamp in self.last_notification_time.items()
-                        if sent_time - timestamp > 3600
+                        if sent_time - timestamp > self._notification_record_max_age(key, 3600)
                     ]
                     for key in expired_keys:
                         del self.last_notification_time[key]
@@ -11425,6 +11599,14 @@ class XianyuLive:
                 logger.warning(f"检测到正常的令牌过期，跳过通知: {error_message}")
                 return
 
+            if self._should_hold_alert_for_long_login_grace(notification_type, verification_url, attachment_path):
+                grace_left = self._long_login_renew_grace_remaining()
+                logger.warning(
+                    f"【{self.cookie_id}】长登录续登录宽限期内，先不推送告警({notification_type})；"
+                    f"{int(grace_left // 60) + 1} 分钟内仍没恢复才推送"
+                )
+                return
+
             notification_key = f"token:{notification_type}"
 
             # 为Token刷新异常通知使用特殊的3小时冷却时间
@@ -11434,7 +11616,7 @@ class XianyuLive:
                 cooldown_desc = f"{max(1, int(cooldown_time // 60))}分钟"
             elif self._is_token_related_error(error_message):
                 cooldown_time = self.token_refresh_notification_cooldown
-                cooldown_desc = "3小时"
+                cooldown_desc = f"{self.token_refresh_notification_cooldown // 3600}小时"
             else:
                 cooldown_time = self.notification_cooldown
                 cooldown_desc = f"{self.notification_cooldown // 60}分钟"
@@ -11538,7 +11720,7 @@ class XianyuLive:
                     cooldown_desc = f"{max(1, int(self.message_stream_notification_cooldown // 60))}分钟"
                 elif self._is_token_related_error(error_message):
                     next_send_time = current_time + self.token_refresh_notification_cooldown
-                    cooldown_desc = "3小时"
+                    cooldown_desc = f"{self.token_refresh_notification_cooldown // 3600}小时"
                 else:
                     next_send_time = current_time + self.notification_cooldown
                     cooldown_desc = f"{self.notification_cooldown // 60}分钟"

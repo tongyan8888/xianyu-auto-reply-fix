@@ -18,24 +18,23 @@ def _make_live(cookies_str: str) -> XianyuLive:
 class LongLoginRenewTest(unittest.TestCase):
     def test_skips_without_long_login_ticket(self):
         live = _make_live("unb=1; cookie2=old; sgcookie=s")
-        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live._long_login_browser_visit = mock.AsyncMock(return_value=True)
         live.keep_session_alive = mock.AsyncMock(return_value=True)
 
         result = asyncio.run(live._try_long_login_browser_renew("Session过期"))
 
         self.assertFalse(result)
-        live._refresh_cookies_via_browser.assert_not_called()
+        live._long_login_browser_visit.assert_not_called()
         live.keep_session_alive.assert_not_called()
 
     def test_renews_with_ticket_and_verifies_session(self):
         live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
 
-        async def _refresh(triggered_by_refresh_token=False):
-            self.assertFalse(triggered_by_refresh_token)  # 不在刷新函数里重启实例，由调用方接着重试
+        async def _refresh():
             live.cookies_str = "unb=1; cookie2=new; havana_lgc2_77=ticket"
             return True
 
-        live._refresh_cookies_via_browser = _refresh
+        live._long_login_browser_visit = _refresh
         live.keep_session_alive = mock.AsyncMock(return_value=True)
 
         self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
@@ -43,11 +42,11 @@ class LongLoginRenewTest(unittest.TestCase):
 
     def test_reports_failure_when_session_still_invalid(self):
         live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
-        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live._long_login_browser_visit = mock.AsyncMock(return_value=True)
         live.keep_session_alive = mock.AsyncMock(return_value=False)
 
         self.assertFalse(asyncio.run(live._try_long_login_browser_renew("Session过期")))
-        self.assertEqual(live._refresh_cookies_via_browser.await_count, 3)
+        self.assertEqual(live._long_login_browser_visit.await_count, 3)
         self.assertEqual(live.keep_session_alive.await_count, 3)
 
     def test_retries_until_silent_login_completes(self):
@@ -55,7 +54,7 @@ class LongLoginRenewTest(unittest.TestCase):
         live = _make_live("unb=1; cookie2=same; sgcookie=old; havana_lgc2_77=ticket")
         calls = {"n": 0}
 
-        async def _refresh(triggered_by_refresh_token=False):
+        async def _refresh():
             calls["n"] += 1
             if calls["n"] >= 2:
                 live.cookies_str = (
@@ -66,7 +65,7 @@ class LongLoginRenewTest(unittest.TestCase):
         async def _keepalive():
             return "sgcookie=new" in live.cookies_str
 
-        live._refresh_cookies_via_browser = _refresh
+        live._long_login_browser_visit = _refresh
         live.keep_session_alive = _keepalive
 
         with mock.patch("XianyuAutoAsync.asyncio.sleep", new=mock.AsyncMock()) as sleep:
@@ -76,17 +75,17 @@ class LongLoginRenewTest(unittest.TestCase):
 
     def test_retries_after_browser_exception(self):
         live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
-        live._refresh_cookies_via_browser = mock.AsyncMock(side_effect=[RuntimeError("boom"), True])
+        live._long_login_browser_visit = mock.AsyncMock(side_effect=[RuntimeError("boom"), True])
         live.keep_session_alive = mock.AsyncMock(return_value=True)
 
         self.assertTrue(asyncio.run(live._try_long_login_browser_renew("Session过期")))
-        self.assertEqual(live._refresh_cookies_via_browser.await_count, 2)
+        self.assertEqual(live._long_login_browser_visit.await_count, 2)
         live.keep_session_alive.assert_awaited_once()
 
     def test_failure_starts_alert_grace_and_success_clears_it(self):
         """12-08 实测：续登录 70 分钟后才自己成功，宽限期内不该推告警。"""
         live = _make_live("unb=1; cookie2=old; havana_lgc2_77=ticket")
-        live._refresh_cookies_via_browser = mock.AsyncMock(return_value=True)
+        live._long_login_browser_visit = mock.AsyncMock(return_value=True)
         live.keep_session_alive = mock.AsyncMock(return_value=False)
 
         self.assertEqual(live._long_login_renew_grace_remaining(), 0)
