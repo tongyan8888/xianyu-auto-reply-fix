@@ -8757,9 +8757,9 @@ class XianyuLive:
 
             def _on_response(response):
                 try:
-                    url = response.url
+                    url = response.url.split('?', 1)[0]
                     if re.search(r'passport|havana|silent|autologin|login\.do', url, re.I):
-                        login_hits.append(f"{response.status} {url.split('?', 1)[0][-80:]}")
+                        login_hits.append(f"{response.status} {url[-80:]}")
                 except Exception:
                     pass
 
